@@ -1,0 +1,36 @@
+#!/usr/bin/make -f
+# Pavouk needs Rust >= 1.90 (Cargo.toml), newer than the distributions ship, so
+# the toolchain is bootstrapped with rustup into a build-local directory.
+export RUSTUP_HOME = $(CURDIR)/debian/.rustup
+export CARGO_HOME = $(CURDIR)/debian/.cargo
+export PATH := $(CARGO_HOME)/bin:$(PATH)
+# A system Rust in PATH is fine, the build uses its own.
+export RUSTUP_INIT_SKIP_PATH_CHECK = yes
+# Keep symbols in the binary so that dh_strip can fill the -dbgsym package.
+export CARGO_PROFILE_RELEASE_STRIP = false
+
+RUST_VERSION = 1.95.0
+
+%:
+	dh $@
+
+override_dh_auto_build:
+	curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o debian/rustup-init.sh
+	sh debian/rustup-init.sh -y --no-modify-path --profile minimal --default-toolchain $(RUST_VERSION)
+	RUSTUP_TOOLCHAIN=$(RUST_VERSION) cargo build --release --locked
+
+override_dh_auto_test:
+ifeq (,$(filter nocheck,$(DEB_BUILD_OPTIONS)))
+	mkdir -p debian/.home
+	HOME=$(CURDIR)/debian/.home RUSTUP_TOOLCHAIN=$(RUST_VERSION) cargo test --release --locked
+	appstreamcli validate --no-net debian/io.github.mikeshcz.Pavouk.metainfo.xml
+endif
+
+override_dh_auto_install:
+	install -D -m 0755 target/release/pavouk debian/pavouk/usr/bin/pavouk
+	install -D -m 0644 assets/logo.svg debian/pavouk/usr/share/icons/hicolor/scalable/apps/pavouk.svg
+
+override_dh_dwz:
+
+override_dh_auto_clean:
+	rm -rf target debian/.rustup debian/.cargo debian/.home debian/rustup-init.sh

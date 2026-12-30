@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="console-application">
+  <id>io.github.mikeshcz.Pavouk</id>
+  <metadata_license>MIT</metadata_license>
+  <project_license>GPL-3.0-only</project_license>
+  <name>Pavouk</name>
+  <summary>Text mode web browser for the terminal</summary>
+  <summary xml:lang="cs">Textový prohlížeč webu do terminálu</summary>
+  <description>
+    <p>Pavouk renders HTML in the terminal itself, without CSS and JavaScript. It offers tabs, history, bookmarks, forms, reader mode and images in terminals with a graphics protocol.</p>
+    <p xml:lang="cs">Pavouk vykresluje HTML přímo v terminálu, bez CSS a JavaScriptu. Nabízí panely, historii, záložky, formuláře, režim čtení a obrázky v terminálech s grafickým protokolem.</p>
+  </description>
+  <developer id="io.github.mikeshcz">
+    <name>Michal Šára</name>
+  </developer>
+  <url type="homepage">https://github.com/MikeshCZ/Pavouk</url>
+  <url type="bugtracker">https://github.com/MikeshCZ/Pavouk/issues</url>
+  <icon type="stock">pavouk</icon>
+  <launchable type="desktop-id">pavouk.desktop</launchable>
+  <provides>
+    <binary>pavouk</binary>
+  </provides>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.2.1" date="2026-12-30"/>
+  </releases>
+</component>

@@ -1,0 +1,42 @@
+Source: pavouk
+Section: web
+Priority: optional
+Maintainer: Vítězslav Dvořák <info@vitexsoftware.cz>
+Build-Depends:
+ debhelper-compat (= 13),
+ appstream,
+ build-essential,
+ ca-certificates,
+ curl,
+ libssl-dev,
+ pkg-config,
+Standards-Version: 4.7.0
+Homepage: https://github.com/MikeshCZ/Pavouk
+Vcs-Git: https://github.com/Vitexus/Pavouk.git
+Vcs-Browser: https://github.com/Vitexus/Pavouk
+Rules-Requires-Root: no
+
+Package: pavouk
+Architecture: any
+Depends:
+ ${shlibs:Depends},
+ ${misc:Depends},
+ ca-certificates,
+Recommends:
+ xdg-utils,
+Suggests:
+ mpv,
+ yt-dlp,
+ firefox-esr | firefox,
+ wl-clipboard | xclip | xsel,
+Description: text mode web browser for the terminal
+ Pavouk renders HTML in the terminal itself, without CSS and JavaScript.
+ It is written in Rust on top of the Ratatui library. Its user interface
+ is in Czech.
+ .
+ Features include tabs, history, bookmarks, forms, persistent cookies,
+ reader mode, images over the sixel, kitty or iTerm2 protocol, and a plain
+ text dump of a page.
+ .
+ With optional programs installed it also plays audio and video (mpv,
+ yt-dlp) and loads pages that need JavaScript through headless Firefox.

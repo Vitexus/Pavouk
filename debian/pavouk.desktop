@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Pavouk
+GenericName=Web Browser
+GenericName[cs]=Webový prohlížeč
+Comment=Text mode web browser for the terminal
+Comment[cs]=Textový prohlížeč webu do terminálu
+Exec=pavouk
+Icon=pavouk
+Terminal=true
+Categories=Network;WebBrowser;ConsoleOnly;

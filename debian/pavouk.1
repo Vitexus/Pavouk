@@ -1,0 +1,72 @@
+.TH PAVOUK 1 "2026-12-30" "pavouk 0.2.1" "User Commands"
+.SH NAME
+pavouk \- text mode web browser for the terminal
+.SH SYNOPSIS
+.B pavouk
+[\fIOPTIONS\fR] [\fIADDRESS\fR | \fIFILE\fR | \fISEARCH TERMS\fR]
+.SH DESCRIPTION
+Pavouk renders HTML in the terminal without CSS and JavaScript. An existing
+local file takes precedence over a web address; anything which is not an
+address is searched for using DuckDuckGo. The user interface is in Czech.
+.SH OPTIONS
+.TP
+.B \-\-dump
+Print the page as plain text and exit.
+.TP
+.BI \-\-width " N"
+Line width used by \fB\-\-dump\fR (default 80).
+.TP
+.B \-\-reader
+Start in reader mode, showing only the article.
+.TP
+.B \-\-style
+Show a sample of all supported styles and elements.
+.TP
+.B \-\-readme
+Show the upstream documentation.
+.TP
+.B \-\-license
+Show the license of Pavouk and of all linked libraries.
+.TP
+.BR \-h ", " \-\-help
+Show help and exit.
+.TP
+.BR \-V ", " \-\-version
+Show the version and exit.
+.SH KEYS
+.TP
+.BR ? ", " F1
+Show all key bindings.
+.TP
+.B o
+Enter an address or a search term.
+.TP
+.B Tab
+Select the next link or form field.
+.TP
+.B Enter
+Follow the selected link.
+.TP
+.BR H ", " L
+Go back or forward.
+.TP
+.B S
+Settings.
+.TP
+.B q
+Quit.
+.SH FILES
+.TP
+.I ~/.local/share/pavouk
+Bookmarks and cookies.
+.TP
+.I ~/.config/pavouk/settings.json
+Settings.
+.TP
+.I ~/.cache/pavouk
+Temporary Firefox profile and downloaded documents.
+.SH SEE ALSO
+.BR mpv (1),
+.BR yt\-dlp (1)
+.SH AUTHOR
+Pavouk was written by Michal Šára.

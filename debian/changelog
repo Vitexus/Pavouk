@@ -1,0 +1,5 @@
+pavouk (0.2.1-1) unstable; urgency=medium
+
+  * Initial Debian packaging of upstream release 0.2.1.
+
+ -- Vítězslav Dvořák <info@vitexsoftware.cz>  Wed, 30 Dec 2026 14:00:00 +0100

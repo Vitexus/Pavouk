@@ -1,0 +1,11 @@
+/.cargo/
+/.rustup/
+/.home/
+/.debhelper/
+/rustup-init.sh
+/pavouk/
+/pavouk.substvars
+/*.debhelper
+/*.debhelper.log
+/debhelper-build-stamp
+/files

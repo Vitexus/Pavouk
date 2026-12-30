@@ -1,0 +1,35 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: Pavouk
+Upstream-Contact: https://github.com/MikeshCZ/Pavouk/issues
+Source: https://github.com/MikeshCZ/Pavouk
+
+Files: *
+Copyright: 2026 Michal Šára
+License: GPL-3.0-only
+
+Files: debian/*
+Copyright: 2026 Vítězslav Dvořák <info@vitexsoftware.cz>
+License: GPL-3.0-only
+
+Files: licenses/*
+Copyright: authors of the respective Rust libraries
+License: license-texts
+Comment:
+ License texts of statically linked libraries which do not ship them.
+ The complete list of linked libraries with their licenses is compiled into
+ the binary and printed by "pavouk --license".
+
+License: license-texts
+ Each file is the verbatim license text of the library it is named after.
+
+License: GPL-3.0-only
+ This program is free software: you can redistribute it and/or modify it
+ under the terms of the GNU General Public License version 3 as published by
+ the Free Software Foundation.
+ .
+ This program is distributed in the hope that it will be useful, but WITHOUT
+ ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ FITNESS FOR A PARTICULAR PURPOSE.
+ .
+ On Debian systems the full text of the GNU General Public License version 3
+ is in /usr/share/common-licenses/GPL-3.
