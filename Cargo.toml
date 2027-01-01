@@ -1,6 +1,6 @@
 [package]
 name = "pavouk"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 # Nejnižší verze, kterou vyžadují použité knihovny.
 rust-version = "1.90"
@@ -13,19 +13,41 @@ base64 = "0.23.1"
 directories = "6.0.0"
 ego-tree = "0.11.1"
 encoding_rs = "0.8.44"
+icu_normalizer = { version = "2.4.0", default-features = false, features = ["compiled_data"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
-libc = "0.2.192"
 percent-encoding = "2.3.2"
 pulldown-cmark = { version = "0.13.6", default-features = false, features = ["html"] }
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
 ratatui-image = { version = "12", default-features = false, features = ["crossterm"] }
+# Bez podpory svgz: ta rozbaluje bez omezení velikosti, takže by malý soubor dokázal zabrat celou paměť.
+resvg = { version = "0.51.0", default-features = false, features = ["text", "system-fonts", "memmap-fonts", "raster-images"] }
+roxmltree = "0.21.3"
 scraper = { version = "0.29.0", default-features = false }
 serde_json = "1.0.157"
+sys-locale = "0.3.2"
 tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
 unicode-width = "0.2.3"
 # Systémové OpenSSL místo výchozího rustls: to s sebou táhne aws-lc, jehož překlad trvá minuty.
 ureq = { version = "3.6.1", default-features = false, features = ["native-tls-no-default", "gzip", "cookies", "json"] }
 url = "2.5.9"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.192"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Console",
+    "Win32_System_DataExchange",
+    "Win32_System_JobObjects",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_Threading",
+    "Win32_System_Time",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [profile.dev.package."*"]
 debug = false

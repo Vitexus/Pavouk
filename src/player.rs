@@ -1,9 +1,7 @@
 //! Zvuk a video přes `mpv` a dokumenty přes `tdf` přímo v terminálu.
 
 use std::ffi::OsString;
-use std::fs::DirBuilder;
 use std::io::{self, Write};
-use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 
@@ -17,8 +15,10 @@ use ratatui::layout::Rect;
 use ratatui_image::picker::ProtocolType;
 use url::Url;
 
-use crate::js::remove_stale;
+use crate::platform;
 use crate::render::{Media, truecolor};
+use crate::storage;
+use crate::texts::t;
 
 /// Přípony místních souborů, které se smí předat jinému programu.
 const MEDIA: &[&str] = &[
@@ -30,6 +30,9 @@ const YT_DLP: &str = "yt-dlp";
 
 /// Větší obraz by se do okna stejně zmenšoval. Když takový není, vezme se jakýkoli.
 const YOUTUBE_FORMAT: &str = "--ytdl-format=bv*[height<=720]+ba/b[height<=720]/bv*+ba/b";
+
+/// Kód, kterým na Windows skončí program přerušený přes Ctrl+C (`STATUS_CONTROL_C_EXIT`).
+const CTRL_C_EXIT: i32 = 0xC000_013A_u32 as i32;
 
 /// Co se má přehrát nebo zobrazit, jakmile rozhraní uvolní terminál.
 pub struct Playback {
@@ -117,7 +120,7 @@ impl Window {
         [
             format!("--lavfi-complex={graph}").into(),
             "--osd-font-size=70".into(),
-            "--osd-msg1=${media-title}\n${time-pos}${?duration: / ${duration}}${?pause==yes:   pauza}".into(),
+            ["--osd-msg1=${media-title}\n${time-pos}${?duration: / ${duration}}${?pause==yes:   ", t().media.paused, "}"].concat().into(),
         ]
     }
 }
@@ -126,20 +129,20 @@ impl Window {
 pub fn playable(url: &Url) -> Result<OsString, String> {
     let path = match url.scheme() {
         "about" => {
-            let data = sample(url.path()).ok_or("Taková ukázka není")?;
-            let dirs = directories::ProjectDirs::from("", "", "pavouk").ok_or("Neznámý domovský adresář")?;
+            let data = sample(url.path()).ok_or(t().media.no_sample)?;
+            let dirs = storage::dirs().ok_or(t().storage.no_home)?;
             let path = dirs.cache_dir().join(url.path());
             std::fs::create_dir_all(dirs.cache_dir())
                 .and_then(|()| std::fs::write(&path, data))
-                .map_err(|e| format!("Ukázku se nepodařilo uložit: {e}"))?;
+                .map_err(|e| (t().media.sample_not_saved)(&e))?;
             path
         }
         "file" => {
-            let path = url.to_file_path().map_err(|()| "Neplatná cesta k souboru")?;
+            let path = url.to_file_path().map_err(|()| t().storage.invalid_path)?;
             // Systém by jinak místo videa mohl spustit třeba program.
             let extension = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
             if !path.is_file() || !MEDIA.contains(&extension.as_str()) {
-                return Err(format!("{} není zvuk, video ani PDF", path.display()));
+                return Err((t().media.not_media)(&path.display()));
             }
             path
         }
@@ -160,16 +163,15 @@ pub fn sample(name: &str) -> Option<&'static [u8]> {
 /// Uloží stažený dokument tak, aby ho mohl číst jen vlastník: mohl by být za přihlášením. Smaže ho `play`.
 pub fn save(url: &Url, data: &[u8]) -> Result<OsString, String> {
     let write = || -> io::Result<PathBuf> {
-        let dirs = directories::ProjectDirs::from("", "", "pavouk")
-            .ok_or_else(|| io::Error::other("neznámý domovský adresář"))?;
-        remove_stale(dirs.cache_dir(), "pdf-");
+        let dirs = storage::dirs().ok_or_else(|| io::Error::other(t().storage.no_home_reason))?;
+        storage::remove_stale(dirs.cache_dir(), "pdf-");
         let dir = dirs.cache_dir().join(format!("pdf-{}", std::process::id()));
-        DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
+        platform::private_dir(&dir)?;
         let path = dir.join(file_name(url));
         std::fs::write(&path, data)?;
         Ok(path)
     };
-    write().map(Into::into).map_err(|e| format!("Dokument se nepodařilo uložit: {e}"))
+    write().map(Into::into).map_err(|e| (t().media.document_not_saved)(&e))
 }
 
 /// Jméno souboru podle adresy. Prohlížeč ho ukazuje v záhlaví.
@@ -183,7 +185,7 @@ fn file_name(url: &Url) -> String {
         Some(stem) => &name[..stem.len()],
         None => &name,
     };
-    format!("{}.pdf", if stem.is_empty() { "dokument" } else { stem })
+    format!("{}.pdf", if stem.is_empty() || platform::reserved_name(stem) { t().media.document } else { stem })
 }
 
 /// Čím má `mpv` kreslit obraz. Co neumí, to přeskočí. Kreslení ze znaků funguje všude.
@@ -214,30 +216,21 @@ pub fn youtube_available() -> bool {
 }
 
 fn installed(name: &str) -> bool {
-    std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(name).is_file()))
+    platform::find_program(name).is_some()
 }
 
 /// Předá terminál jinému programu a počká, až skončí. Volající pak musí celou obrazovku překreslit.
 pub fn play(playback: &Playback) -> Result<(), String> {
-    // Ctrl+C dostane celá skupina procesů, ukončit má ale jen spuštěný program. Ten si obsluhu vrátí na výchozí.
-    extern "C" fn ignore(_: libc::c_int) {}
-    let handler = ignore as extern "C" fn(libc::c_int);
-    let before = unsafe { libc::signal(libc::SIGINT, handler as libc::sighandler_t) };
-    let result = hand_over(playback);
-    if before != libc::SIG_ERR {
-        unsafe { libc::signal(libc::SIGINT, before) };
-    }
+    let result = platform::ignoring_interrupt(|| hand_over(playback));
     if let Some(dir) = Path::new(&playback.target).parent().filter(|_| playback.temporary) {
         let _ = std::fs::remove_dir_all(dir);
     }
     let name = program(playback.kind);
-    match result.map_err(|e| format!("{name} se nepodařilo spustit: {e}"))?.code() {
-        // U mpv znamená 4 ukončení signálem, tedy třeba Ctrl+C.
-        Some(0 | 4) | None => Ok(()),
-        Some(_) if playback.youtube => {
-            Err(format!("Video není dostupné, nebo je {YT_DLP} zastaralý. Klávesy gx zkusí výchozí aplikaci"))
-        }
-        Some(_) => Err(format!("{name} soubor nedokáže otevřít, klávesy gx zkusí výchozí aplikaci")),
+    match result.map_err(|e| (t().messages.not_started)(&name, &e))?.code() {
+        // U mpv znamená 4 ukončení signálem, tedy třeba Ctrl+C. Windows pro něj mají vlastní kód.
+        Some(0 | 4 | CTRL_C_EXIT) | None => Ok(()),
+        Some(_) if playback.youtube => Err((t().media.youtube_failed)(&YT_DLP)),
+        Some(_) => Err((t().media.not_playable)(&name)),
     }
 }
 
@@ -249,7 +242,17 @@ fn hand_over(playback: &Playback) -> io::Result<ExitStatus> {
     }
     out.flush()?;
     disable_raw_mode()?;
-    let run = |window| Command::new(program(playback.kind)).args(arguments(playback, window)).status();
+    let name = program(playback.kind);
+    let program = platform::find_program(name).unwrap_or_else(|| name.into());
+    let run = |window| {
+        let mut command = Command::new(&program);
+        if cfg!(windows) {
+            // `mpv.exe` je okenní program a s terminálem pracuje, jen když mu to řekne tahle proměnná.
+            // Jinak ji nastavuje `mpv.com`, které ale v `PATH` být nemusí.
+            command.env("_started_from_console", "yes");
+        }
+        command.args(arguments(playback, window)).status()
+    };
     let mut status = run(playback.window);
     // Kódem 1 skončí starší mpv, které přepínače pro okno nezná, kódem 2 sestavení bez filtrů pro obraz zvuku.
     let refused = |code| code == Some(1) || code == Some(2) && playback.kind == Media::Audio;
@@ -273,7 +276,7 @@ fn take_screen(out: &mut io::Stdout, kind: Media) -> io::Result<()> {
     queue!(out, Clear(ClearType::All), MoveTo(0, 0), Show)?;
     if kind == Media::Audio {
         // Řádek může skončit až po návratu z režimu raw, proto i návrat na začátek.
-        write!(out, "Přehrávám zvuk.  mezerník: pauza   ← →: posun   9 0: hlasitost   q: zpět do Pavouka\r\n\r\n")?;
+        write!(out, "{}\r\n\r\n", t().media.playing_audio)?;
     }
     out.flush()
 }

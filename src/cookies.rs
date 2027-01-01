@@ -3,12 +3,14 @@
 //! Ukládají se jen ty, kterým web nastavil platnost; ostatní mají podle normy skončit s programem.
 
 use std::collections::BTreeMap;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
+
+use crate::storage;
+use crate::texts::t;
 
 /// Cookies podle domény, cesty a jména.
 type Map = BTreeMap<String, Value>;
@@ -24,7 +26,7 @@ impl Cookies {
     /// Načte cookies z disku. Druhá hodnota je případné varování pro uživatele.
     pub fn load(path: Option<PathBuf>, agent: &ureq::Agent) -> (Self, Option<String>) {
         let Some(path) = path else {
-            return (Self { path: None, base: Map::new() }, Some("Cookies nebude kam uložit".into()));
+            return (Self { path: None, base: Map::new() }, Some(t().storage.cookies_nowhere.into()));
         };
         let loaded = read(&path).and_then(|(text, base)| {
             if !text.is_empty() {
@@ -36,7 +38,7 @@ impl Cookies {
             Ok(base) => (Self { path: Some(path), base }, None),
             // Vadný soubor se nepřepisuje, ať se dá zachránit.
             Err(e) => {
-                let warning = format!("Cookies nejdou načíst, a proto se nebudou ukládat: {e}");
+                let warning = (t().storage.cookies_not_loaded)(&e);
                 (Self { path: None, base: Map::new() }, Some(warning))
             }
         }
@@ -51,7 +53,7 @@ impl Cookies {
         if current == self.base {
             return Ok(());
         }
-        let _lock = lock(path)?;
+        let _lock = storage::lock(path)?;
         let mut disk = read(path)?.1;
         merge(&mut disk, &self.base, &current);
         write(path, &disk)?;
@@ -63,7 +65,7 @@ impl Cookies {
         agent.cookie_jar_lock().clear();
         self.base.clear();
         let Some(path) = &self.path else { return Ok(()) };
-        let _lock = lock(path)?;
+        let _lock = storage::lock(path)?;
         write(path, &Map::new())
     }
 }
@@ -98,36 +100,13 @@ fn read(path: &Path) -> io::Result<(String, Map)> {
     }
 }
 
-/// Zámek proti souběžnému zápisu; uvolní se zavřením souboru.
-pub fn lock(path: &Path) -> io::Result<File> {
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir)?;
-    }
-    let file = private(&path.with_extension("lock"))?;
-    file.lock()?;
-    Ok(file)
-}
-
-/// Cookies fungují jako hesla, takže soubor smí číst jen vlastník.
-fn private(path: &Path) -> io::Result<File> {
-    OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)
-}
-
 fn write(path: &Path, cookies: &Map) -> io::Result<()> {
-    replace(path, &serde_json::to_vec(&cookies.values().collect::<Vec<_>>())?)
-}
-
-/// Nahradí celý soubor najednou, takže po pádu nezůstane napůl zapsaný.
-pub fn replace(path: &Path, data: &[u8]) -> io::Result<()> {
-    let tmp = path.with_extension("tmp");
-    private(&tmp)?.write_all(data)?;
-    fs::rename(&tmp, path)
+    storage::replace(path, &serde_json::to_vec(&cookies.values().collect::<Vec<_>>())?)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
     use ureq::http::Uri;
 
     fn set(agent: &ureq::Agent, cookie: &str) {
@@ -156,7 +135,8 @@ mod tests {
         let mut in_a = Cookies::load(Some(path.clone()), &crate::net::agent()).0;
         in_a.save(&a).unwrap();
         assert_eq!(names(&path), ["stara"]);
-        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        #[cfg(unix)]
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&fs::metadata(&path).unwrap().permissions()) & 0o777, 0o600);
 
         let mut in_b = Cookies::load(Some(path.clone()), &b).0;
         set(&b, "z_b=1; Max-Age=1000");

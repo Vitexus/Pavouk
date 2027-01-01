@@ -24,9 +24,15 @@ fn main() -> Result<(), Error> {
     for path in ["build.rs", "Cargo.lock", "licenses"] {
         println!("cargo:rerun-if-changed={path}");
     }
+    // Vykreslování stránky se zanořuje a hlavní vlákno má na Windows jen 1 MB zásobníku. Jinde mívá 8 MB.
+    let target = |name: &str| std::env::var(format!("CARGO_CFG_TARGET_{name}")).unwrap_or_default();
+    if target("OS") == "windows" && target("ENV") == "msvc" {
+        println!("cargo:rustc-link-arg-bins=/STACK:8388608");
+    }
     let mut libraries = libraries()?;
     libraries.push(Library {
-        name: "Standardní knihovna jazyka Rust".into(),
+        // Jméno v jazyce uživatele doplní až program.
+        name: "STANDARD_LIBRARY".into(),
         version: String::new(),
         license: "MIT OR Apache-2.0".into(),
         url: "https://github.com/rust-lang/rust".into(),
@@ -113,8 +119,9 @@ fn read(path: &Path) -> Result<String, Error> {
     Ok(text.trim_matches('\n').trim_end().to_string())
 }
 
+/// Řádky tabulky a za ní texty licencí. Záhlaví tabulky doplní program v jazyce uživatele.
 fn page(libraries: &[Library]) -> String {
-    let mut html = String::from("<table><tr><th>Knihovna<th>Verze<th>Licence\n");
+    let mut html = String::new();
     // Stejný text se vypíše jen jednou, se jmény všech knihoven, kterých se týká.
     let mut groups: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for l in libraries {

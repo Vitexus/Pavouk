@@ -1,5 +1,8 @@
 //! Převod DOM na řádky textu o dané šířce.
 
+mod out;
+mod table;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
@@ -9,10 +12,12 @@ use scraper::Node;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use url::Url;
 
+use self::out::{Out, push_str};
 use crate::images::{Known, Sizes, too_small};
 use crate::net::has_pdf_extension;
 use crate::page::{Kind, Page, attr, clean, is_hidden, tag, text_of};
 use crate::reader::Article;
+use crate::texts::t;
 use crate::youtube;
 
 /// Šířka pro měření přirozené velikosti buněk tabulky.
@@ -58,8 +63,40 @@ pub struct Picture {
     pub item: Option<usize>,
 }
 
+/// Jak úsek textu navazuje na předchozí.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Join {
+    /// Nenavazuje, začíná jím odstavec, buňka tabulky a podobně.
+    Nothing,
+    /// Řádek skončil v mezeře nebo značkou `br`.
+    Space,
+    /// Řádek se zalomil uprostřed slova.
+    Word,
+}
+
+/// Souvislý úsek textu na jednom řádku. Nepatří do něj odsazení, rámečky ani sousední buňky tabulky.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Part {
+    pub line: usize,
+    pub col: usize,
+    pub width: usize,
+    pub join: Join,
+}
+
+/// Nadpis do osnovy stránky.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Heading {
+    pub line: usize,
+    /// Úroveň od 1 do 6.
+    pub level: u8,
+    pub text: String,
+}
+
 pub struct Layout {
     pub lines: Vec<Line>,
+    /// Text stránky v pořadí, v jakém se čte.
+    pub parts: Vec<Part>,
+    pub headings: Vec<Heading>,
     pub pictures: Vec<Picture>,
     /// Obrázky, které by se zobrazily, kdyby byly stažené.
     pub wanted: Vec<Url>,
@@ -94,8 +131,8 @@ pub fn render(page: &Page, width: usize, images: Option<&Sizes>, frames: bool, a
         lists: Vec::new(),
     };
     if let Some(heading) = article.and_then(|a| a.heading.as_ref()) {
-        r.out.text(heading, Ctx { style: heading_style(Style::default(), "h1"), ..Ctx::default() });
-        r.out.margin();
+        let ctx = Ctx { style: heading_style(Style::default(), "h1"), ..Ctx::default() };
+        r.heading(1, None, |r| r.out.text(heading, ctx));
     }
     if let Some(lead) = article.and_then(|a| page.html.tree.get(a.lead?)) {
         r.walk(lead, Ctx::default());
@@ -104,7 +141,7 @@ pub fn render(page: &Page, width: usize, images: Option<&Sizes>, frames: bool, a
     let root = article.and_then(|a| page.html.tree.get(a.root)).unwrap_or(page.html.tree.root());
     r.walk(root, Ctx::default());
     r.out.flush();
-    let Out { lines, anchors, pictures, .. } = r.out;
+    let Out { lines, parts, headings, anchors, pictures, .. } = r.out;
     let mut wanted = r.wanted;
     let mut seen = HashSet::new();
     wanted.retain(|u| seen.insert(u.clone()));
@@ -129,13 +166,14 @@ pub fn render(page: &Page, width: usize, images: Option<&Sizes>, frames: bool, a
             map.entry(name).or_insert(line);
         }
     }
-    Layout { lines, pictures, wanted, items: r.items, positions, anchors: map, main }
+    Layout { lines, parts, headings, pictures, wanted, items: r.items, positions, anchors: map, main }
 }
 
 /// Umí terminál 24bitové barvy?
 pub fn truecolor() -> bool {
     static SUPPORTED: LazyLock<bool> =
-        LazyLock::new(|| std::env::var("COLORTERM").is_ok_and(|v| matches!(v.as_str(), "truecolor" | "24bit")));
+        // Konzole ve Windows je umějí všechny, jen to neoznamují.
+        LazyLock::new(|| cfg!(windows) || std::env::var("COLORTERM").is_ok_and(|v| matches!(v.as_str(), "truecolor" | "24bit")));
     *SUPPORTED
 }
 
@@ -159,262 +197,11 @@ fn heading_color(name: &str, truecolor: bool) -> Color {
     if truecolor { Color::from_u32(rgb) } else { Color::Indexed(indexed) }
 }
 
+/// V užším místě se místo obrázku vypíše popisek.
+const MIN_PICTURE: usize = 6;
+
 /// Vnitřní název kotvy hlavního obsahu; skutečné id nemůže obsahovat řídicí znak.
 const MAIN: &str = "\0main";
-
-struct Prefix {
-    /// Odrážka pro první řádek, má stejnou šířku jako `rest`.
-    first: Option<String>,
-    rest: String,
-}
-
-/// Skládá slova do řádků a hlídá odsazení a prázdné řádky.
-struct Out {
-    width: usize,
-    lines: Vec<Line>,
-    cur: Line,
-    cur_w: usize,
-    word: Line,
-    word_w: usize,
-    space: Option<(Style, Option<usize>)>,
-    prefixes: Vec<Prefix>,
-    /// Hloubka odsazení, se kterou se má před dalším řádkem vložit mezera.
-    blank: Option<usize>,
-    anchors: Vec<(String, usize)>,
-    pictures: Vec<Picture>,
-    /// Počet dosud vypsaných znaků.
-    emitted: usize,
-    /// Prvky, které mají při zápisu řádku dostat rámeček.
-    boxed: HashSet<usize>,
-}
-
-fn push_str(line: &mut Line, text: &str, style: Style, item: Option<usize>) {
-    match line.last_mut() {
-        Some(s) if s.style == style && s.item == item => s.text.push_str(text),
-        _ => line.push(Span { text: text.to_string(), style, item }),
-    }
-}
-
-impl Out {
-    fn new(width: usize) -> Self {
-        Self {
-            width,
-            lines: Vec::new(),
-            cur: Vec::new(),
-            cur_w: 0,
-            word: Vec::new(),
-            word_w: 0,
-            space: None,
-            prefixes: Vec::new(),
-            blank: None,
-            anchors: Vec::new(),
-            pictures: Vec::new(),
-            emitted: 0,
-            boxed: HashSet::new(),
-        }
-    }
-
-    fn avail(&self) -> usize {
-        let used: usize = self.prefixes.iter().map(|p| p.rest.width()).sum();
-        self.width.saturating_sub(used).max(1)
-    }
-
-    fn put_char(&mut self, c: char, style: Style, item: Option<usize>) {
-        // Řídicí znaky, měkké dělení a přepínače směru textu se nevypisují.
-        if c.is_control() || matches!(c, '\u{ad}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}') {
-            return;
-        }
-        let c = if c == '\u{a0}' { ' ' } else { c };
-        push_str(&mut self.word, c.encode_utf8(&mut [0; 4]), style, item);
-        self.word_w += c.width().unwrap_or(0);
-        self.emitted += 1;
-    }
-
-    fn text(&mut self, text: &str, ctx: Ctx) {
-        for c in text.chars() {
-            match c {
-                '\n' if ctx.pre => self.newline(),
-                '\t' if ctx.pre => (0..4).for_each(|_| self.put_char(' ', ctx.style, ctx.item)),
-                ' ' | '\t' | '\n' | '\r' | '\x0c' if !ctx.pre => {
-                    self.flush_word();
-                    self.space.get_or_insert((ctx.style, ctx.item));
-                }
-                _ => self.put_char(c, ctx.style, ctx.item),
-            }
-        }
-    }
-
-    /// Text u pravého okraje současného řádku. Když se tam nevejde, pokračuje na dalším.
-    fn right(&mut self, text: &str, ctx: Ctx) {
-        self.flush_word();
-        self.space = None;
-        if !self.cur.is_empty() && self.cur_w + 1 + text.width() > self.avail() {
-            self.commit();
-        }
-        let gap = self.avail().saturating_sub(self.cur_w + text.width());
-        push_str(&mut self.cur, &" ".repeat(gap), Style::default(), None);
-        self.cur_w += gap;
-        self.literal(text, ctx);
-        self.flush_word();
-    }
-
-    /// Text, ve kterém se mezery zachovají a neláme se v nich.
-    fn literal(&mut self, text: &str, ctx: Ctx) {
-        text.chars().for_each(|c| self.put_char(c, ctx.style, ctx.item));
-    }
-
-    fn flush_word(&mut self) {
-        if self.word.is_empty() {
-            return;
-        }
-        let avail = self.avail();
-        let word = std::mem::take(&mut self.word);
-        let word_w = std::mem::take(&mut self.word_w);
-        let space = self.space.take().filter(|_| !self.cur.is_empty());
-        if !self.cur.is_empty() && self.cur_w + space.is_some() as usize + word_w > avail {
-            self.commit();
-        } else if let Some((style, item)) = space {
-            // Mezera patří k odkazu, jen když jím pokračuje i následující slovo.
-            let inside = item.is_some() && word[0].item == item && self.cur.last().is_some_and(|s| s.item == item);
-            let (style, item) = if inside { (style, item) } else { (Style::default(), None) };
-            push_str(&mut self.cur, " ", style, item);
-            self.cur_w += 1;
-        }
-        if word_w <= avail {
-            for s in word {
-                push_str(&mut self.cur, &s.text, s.style, s.item);
-            }
-            self.cur_w += word_w;
-            return;
-        }
-        for s in word {
-            for c in s.text.chars() {
-                let w = c.width().unwrap_or(0);
-                if self.cur_w + w > avail && !self.cur.is_empty() {
-                    self.commit();
-                }
-                push_str(&mut self.cur, c.encode_utf8(&mut [0; 4]), s.style, s.item);
-                self.cur_w += w;
-            }
-        }
-    }
-
-    fn commit(&mut self) {
-        let content = std::mem::take(&mut self.cur);
-        self.cur_w = 0;
-        self.push_line(content);
-    }
-
-    fn push_line(&mut self, content: Line) {
-        if let Some(depth) = self.blank.take() {
-            self.push_blank(depth);
-        }
-        let edges = self.field_edges(&content);
-        let dim = Style::new().fg(Color::DarkGray);
-        let rest: String = self.prefixes.iter().map(|p| p.rest.as_str()).collect();
-        let mut line = Line::new();
-        for p in &mut self.prefixes {
-            let text = p.first.take().unwrap_or_else(|| p.rest.clone());
-            push_str(&mut line, &text, dim, None);
-        }
-        line.extend(content);
-        let Some((top, bottom)) = edges else { return self.lines.push(line) };
-        let edge = |content: Line| {
-            let mut line = Line::new();
-            push_str(&mut line, &rest, dim, None);
-            line.extend(content);
-            line
-        };
-        self.lines.extend([edge(top), line, edge(bottom)]);
-    }
-
-    /// Horní a dolní hrany rámečků kolem polí na řádku, pokud na něm nějaká jsou.
-    fn field_edges(&self, content: &Line) -> Option<(Line, Line)> {
-        let is_boxed = |s: &Span| s.item.is_some_and(|i| self.boxed.contains(&i));
-        if self.boxed.is_empty() || !content.iter().any(is_boxed) {
-            return None;
-        }
-        let (mut top, mut bottom) = (Line::new(), Line::new());
-        for part in content.chunk_by(|a, b| a.item == b.item) {
-            let width: usize = part.iter().map(|s| s.text.width()).sum();
-            if is_boxed(&part[0]) {
-                let rule = "─".repeat(width.saturating_sub(2));
-                push_str(&mut top, &format!("╭{rule}╮"), part[0].style, part[0].item);
-                push_str(&mut bottom, &format!("╰{rule}╯"), part[0].style, part[0].item);
-            } else {
-                push_str(&mut top, &" ".repeat(width), Style::default(), None);
-                push_str(&mut bottom, &" ".repeat(width), Style::default(), None);
-            }
-        }
-        Some((top, bottom))
-    }
-
-    fn push_blank(&mut self, depth: usize) {
-        let blank = |l: &Line| l.iter().all(|s| s.item.is_none() && s.text.chars().all(|c| c == ' ' || c == '│'));
-        let after_picture = self.pictures.last().is_some_and(|p| p.line + p.rows == self.lines.len());
-        if !after_picture && self.lines.last().is_none_or(blank) {
-            return;
-        }
-        let text: String = self.prefixes.iter().take(depth).map(|p| p.rest.as_str()).collect();
-        let text = text.trim_end().to_string();
-        self.lines.push(vec![Span { text, style: Style::new().fg(Color::DarkGray), item: None }]);
-    }
-
-    /// Vyhradí místo pro obrázek. Mezery nesou odkaz, takže na obrázek jde kliknout.
-    fn picture(&mut self, url: Url, cols: usize, rows: usize, item: Option<usize>) {
-        self.flush();
-        for row in 0..rows {
-            self.push_line(vec![Span { text: " ".repeat(cols), style: Style::default(), item }]);
-            if row == 0 {
-                let line = self.lines.len() - 1;
-                let col = self.width - self.avail().min(self.width);
-                self.pictures.push(Picture { url: url.clone(), line, col, cols, rows, item });
-            }
-        }
-        self.emitted += 1;
-    }
-
-    /// Ukončí rozepsaný řádek, pokud na něm něco je.
-    fn flush(&mut self) {
-        self.flush_word();
-        self.space = None;
-        if !self.cur.is_empty() {
-            self.commit();
-        }
-    }
-
-    /// Vynucený konec řádku, i prázdného.
-    fn newline(&mut self) {
-        self.flush_word();
-        self.space = None;
-        self.commit();
-    }
-
-    fn margin(&mut self) {
-        self.flush();
-        let depth = self.prefixes.len();
-        self.blank = Some(self.blank.map_or(depth, |b| b.min(depth)));
-    }
-
-    fn push_prefix(&mut self, first: Option<String>, rest: &str) {
-        self.flush();
-        let deep = self.avail() < rest.width() + 20;
-        let rest = if deep { String::new() } else { rest.to_string() };
-        let first = first.filter(|_| !deep);
-        self.prefixes.push(Prefix { first, rest });
-    }
-
-    fn pop_prefix(&mut self) {
-        self.flush();
-        self.prefixes.pop();
-        self.blank = self.blank.map(|b| b.min(self.prefixes.len()));
-    }
-
-    fn anchor(&mut self, name: &str) {
-        let pending = self.cur.is_empty() && self.blank.is_some() && !self.lines.is_empty();
-        self.anchors.push((name.to_string(), self.lines.len() + pending as usize));
-    }
-}
 
 #[derive(Clone, Copy, Default)]
 struct Ctx {
@@ -449,12 +236,6 @@ struct Frame {
     rule: Option<usize>,
 }
 
-struct Cell<'a> {
-    node: NodeRef<'a, Node>,
-    col: usize,
-    span: usize,
-}
-
 impl<'a> Renderer<'a> {
     fn children(&mut self, node: NodeRef<'a, Node>, ctx: Ctx) {
         for child in node.children() {
@@ -482,7 +263,7 @@ impl<'a> Renderer<'a> {
         let replaced = name == "x-noscript" && self.page.request.js;
         if is_hidden(node)
             || replaced
-            || matches!(name, "script" | "style" | "template" | "svg" | "math" | "canvas" | "datalist" | "title" | "noframes" | "noembed")
+            || matches!(name, "script" | "style" | "template" | "math" | "canvas" | "datalist" | "title" | "noframes" | "noembed")
         {
             return;
         }
@@ -531,11 +312,13 @@ impl<'a> Renderer<'a> {
             "br" => self.out.newline(),
             "a" => self.link(node, ctx),
             "img" => self.image(node, ctx),
+            "svg" => self.drawing(node, ctx),
             "iframe" | "frame" | "video" | "audio" | "embed" => self.media(node, ctx),
             // Co Pavouk neumí zobrazit, za to stránka uvnitř značky nabízí náhradu.
             "object" if self.media_source(node).is_some_and(|src| self.is_pdf(node, src)) => self.media(node, ctx),
             "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
-                self.block(node, Ctx { style: heading_style(ctx.style, name), ..ctx });
+                let ctx = Ctx { style: heading_style(ctx.style, name), ..ctx };
+                self.heading(name.as_bytes()[1] - b'0', Some(node), |r| r.children(node, ctx));
             }
             "p" | "figure" | "form" => self.block(node, ctx),
             "fieldset" => self.fieldset(node, ctx),
@@ -603,6 +386,56 @@ impl<'a> Renderer<'a> {
         self.out.margin();
     }
 
+    /// Vypíše nadpis a zapíše ho do osnovy. Text pro ni se bere z hotových řádků, takže odpovídá tomu, co je vidět.
+    fn heading(&mut self, level: u8, node: Option<NodeRef<'a, Node>>, draw: impl FnOnce(&mut Self)) {
+        self.out.margin();
+        let (first_part, first_picture, indent) = (self.out.parts.len(), self.out.pictures.len(), self.out.indent());
+        draw(self);
+        self.out.margin();
+
+        // Kousky textu a odkazy, ke kterým patří.
+        let mut pieces: Vec<(Option<usize>, String)> = Vec::new();
+        let parts = &self.out.parts[first_part..];
+        for part in parts {
+            if let Some(last) = pieces.last_mut().filter(|_| part.join != Join::Word) {
+                last.1.push(' ');
+            }
+            // Odrážka seznamu, ve kterém nadpis je, do osnovy nepatří.
+            let shown = part.col.max(indent)..part.col + part.width;
+            let (mut col, mut inside) = (0, false);
+            for span in &self.out.lines[part.line] {
+                for c in span.text.chars() {
+                    let width = c.width().unwrap_or(0);
+                    // Znaménko bez šířky patří k předchozímu písmenu.
+                    inside = if width > 0 { shown.contains(&col) } else { inside };
+                    col += width;
+                    match pieces.last_mut() {
+                        _ if !inside => {}
+                        Some(last) if last.0 == span.item => last.1.push(c),
+                        _ => pieces.push((span.item, c.into())),
+                    }
+                }
+            }
+        }
+        // Dokumentace mívá u nadpisu odkaz na něj samotný: znak jako # a ¶, nebo jen popisek ikony v závorce.
+        let is_mark = |item: Option<usize>, text: &str| {
+            let to_place = item.is_some_and(|i| matches!(&self.items[i], Item::Link(href) if href.contains('#')));
+            to_place && (text.starts_with('[') || !text.contains(char::is_alphanumeric))
+        };
+        let text: String = pieces.iter().filter(|(item, text)| !is_mark(*item, text)).map(|p| p.1.as_str()).collect();
+        let mut text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let mut line = parts.first().map(|p| p.line);
+        // Nadpis z jediného obrázku, typicky logo, zastoupí jeho popisek.
+        if let Some(picture) = self.out.pictures.get(first_picture).filter(|_| text.is_empty()) {
+            let alt = |n| attr(n, "alt").map(str::trim).filter(|alt| tag(n) == "img" && !alt.is_empty());
+            text = node.and_then(|n| n.descendants().find_map(alt)).map(|alt| format!("[{}]", clean(alt))).unwrap_or_default();
+            line = Some(picture.line);
+        }
+        if let Some(line) = line.filter(|_| !text.is_empty()) {
+            self.out.headings.push(Heading { line, level, text });
+        }
+    }
+
     fn fieldset(&mut self, node: NodeRef<'a, Node>, ctx: Ctx) {
         // Popisek s vlastními prvky musí zůstat v obsahu, aby se daly vybrat.
         let plain = |n: &NodeRef<'a, Node>| {
@@ -662,13 +495,10 @@ impl<'a> Renderer<'a> {
             let mut line = edge("╭─┐".into());
             push_str(&mut line, &title.0, Style::new().add_modifier(Modifier::BOLD), None);
             push_str(&mut line, &format!("┌{}╮", "─".repeat(width - 1 - title.1)), dim, None);
-            self.out.push_line(line);
+            let line = self.out.push_line(line);
+            self.out.parts.push(Part { line, col: self.out.indent() + 3, width: title.1, join: Join::Nothing });
         }
-        let base = self.out.lines.len();
-        let left = self.out.width - self.out.avail().min(self.out.width) + 2;
-        self.out.anchors.extend(inner.anchors.drain(..).map(|(n, l)| (n, l + base)));
-        let moved = inner.pictures.drain(..).map(|p| Picture { line: p.line + base, col: p.col + left, ..p });
-        self.out.pictures.extend(moved);
+        self.out.adopt(&mut inner, self.out.lines.len(), self.out.indent() + 2);
         for (i, content) in inner.lines.into_iter().enumerate() {
             let (start, end, fill) = if frame.rule == Some(i) { ("├─", "─┤", "─") } else { ("│ ", " │", " ") };
             let missing = width.saturating_sub(line_width(&content));
@@ -714,12 +544,24 @@ impl<'a> Renderer<'a> {
         self.out.text(&format!("[{alt}]"), ctx);
     }
 
+    /// Kresba zapsaná přímo ve stránce. Ikony a ozdoby mezi `drawings` nejsou.
+    fn drawing(&mut self, node: NodeRef<'a, Node>, ctx: Ctx) {
+        let Some(drawing) = self.page.drawings.get(&node.id()) else { return };
+        let ctx = self.media_ctx(None, ctx);
+        if self.images.is_some() && self.out.avail() >= MIN_PICTURE && self.place(drawing.url.clone(), None, ctx) {
+            return;
+        }
+        if !drawing.label.is_empty() {
+            self.out.text(&format!("[{}]", drawing.label), ctx);
+        }
+    }
+
     /// Vloží obrázek, pokud už je stažený. Jinak ho případně zařadí ke stažení.
     fn picture(&mut self, node: NodeRef<'a, Node>, src: Option<&str>, ctx: Ctx) -> bool {
-        let (Some(images), Some(src)) = (self.images, src) else { return false };
+        let Some(src) = src.filter(|_| self.images.is_some()) else { return false };
         let pixels = |name| attr(node, name).and_then(|v| v.trim().trim_end_matches("px").parse::<u32>().ok());
         let declared = pixels("width").filter(|w| *w > 0);
-        if too_small(declared, pixels("height").filter(|h| *h > 0)) || self.out.avail() < 6 {
+        if too_small(declared, pixels("height").filter(|h| *h > 0)) || self.out.avail() < MIN_PICTURE {
             return false;
         }
         let Some(url) = self.page.resolve(src) else { return false };
@@ -728,6 +570,12 @@ impl<'a> Renderer<'a> {
         if repeated && node.ancestors().any(|n| tag(n) == "x-noscript") {
             return true;
         }
+        self.place(url, declared, ctx)
+    }
+
+    /// `declared` je šířka uvedená v HTML.
+    fn place(&mut self, url: Url, declared: Option<u32>, ctx: Ctx) -> bool {
+        let Some(images) = self.images else { return false };
         match (images.lookup)(&url) {
             Known::Unknown => self.wanted.push(url),
             Known::Missing => {}
@@ -762,9 +610,9 @@ impl<'a> Renderer<'a> {
             let src = video.as_ref().map_or(src, Url::as_str);
             let title = name.map(|t| format!(": {t}")).unwrap_or_default();
             let (kind, label) = match tag(node) {
-                "video" => (Some(Media::Video), "▶ video"),
-                "audio" => (Some(Media::Audio), "▶ audio"),
-                _ if video.is_some() => (Some(Media::Video), "▶ video"),
+                "video" => (Some(Media::Video), t().content.video),
+                "audio" => (Some(Media::Audio), t().content.audio),
+                _ if video.is_some() => (Some(Media::Video), t().content.video),
                 _ if self.is_pdf(node, src) => (Some(Media::Document), "PDF"),
                 other => (None, other),
             };
@@ -806,7 +654,7 @@ impl<'a> Renderer<'a> {
             let content = attr(n, "content").unwrap_or("");
             if let Some(at) = content.to_ascii_lowercase().find("url=") {
                 let url = content[at + 4..].trim().trim_matches(['"', '\'']);
-                self.labelled_link(&format!("Stránka přesměrovává na: {url}"), Some(url), ctx);
+                self.labelled_link(&(t().content.redirect)(&url), Some(url), ctx);
                 self.out.margin();
             }
         }
@@ -817,7 +665,7 @@ impl<'a> Renderer<'a> {
         let Some(&idx) = self.fields.get(&node.id()) else {
             // Tlačítka ovládaná JavaScriptem a nahrávání souborů nic nedělají.
             match attr(node, "type") {
-                Some("file") => self.out.literal("[soubor – nepodporováno]", dim),
+                Some("file") => self.out.literal(t().content.file_field, dim),
                 _ if tag(node) == "button" => self.children(node, dim),
                 _ => {}
             }
@@ -877,127 +725,6 @@ impl<'a> Renderer<'a> {
         self.out.literal("│", edge);
         self.out.flush_word();
     }
-
-    /// Vykreslí buňku samostatně do dané šířky.
-    fn cell(&mut self, node: NodeRef<'a, Node>, width: usize, ctx: Ctx) -> Out {
-        let outer = std::mem::replace(&mut self.out, Out::new(width));
-        let lists = std::mem::take(&mut self.lists);
-        let bold = ctx.style.add_modifier(Modifier::BOLD);
-        let style = if tag(node) == "th" { bold } else { ctx.style };
-        if let Some(id) = attr(node, "id") {
-            self.out.anchor(id);
-        }
-        self.children(node, Ctx { style, ..ctx });
-        self.out.flush();
-        self.lists = lists;
-        std::mem::replace(&mut self.out, outer)
-    }
-
-    fn table(&mut self, table: NodeRef<'a, Node>, ctx: Ctx) {
-        self.out.margin();
-        let mut row_nodes = Vec::new();
-        for n in table.children() {
-            match tag(n) {
-                "tr" => row_nodes.push(n),
-                "thead" | "tbody" | "tfoot" => row_nodes.extend(n.children().filter(|r| tag(*r) == "tr")),
-                "caption" => self.walk(n, ctx),
-                _ => {}
-            }
-        }
-        let (rows, cols) = grid(&row_nodes);
-        let nested = table.descendants().skip(1).any(|n| tag(n) == "table");
-        let header = rows.first().is_some_and(|r| !r.is_empty() && r.iter().all(|c| tag(c.node) == "th"));
-        let gap = if header { 3 } else { 2 };
-        let gaps = gap * cols.saturating_sub(1);
-        let framed = header && !nested && cols > 1 && self.can_frame() && self.out.avail() >= 4 + gaps + cols * 5;
-        let room = self.out.avail().saturating_sub(gaps + if framed { 4 } else { 0 });
-
-        // Tabulky použité k rozvržení stránky a příliš těsné tabulky vypíšeme pod sebe.
-        if nested || cols < 2 || room < cols * 5 {
-            for (tr, row) in row_nodes.iter().zip(&rows) {
-                if let Some(id) = attr(*tr, "id") {
-                    self.out.anchor(id);
-                }
-                for c in row {
-                    let style = if tag(c.node) == "th" { ctx.style.add_modifier(Modifier::BOLD) } else { ctx.style };
-                    self.out.flush();
-                    self.children(c.node, Ctx { style, ..ctx });
-                    self.out.flush();
-                }
-            }
-            return self.out.margin();
-        }
-
-        let mut natural = vec![0; cols];
-        for c in rows.iter().flatten().filter(|c| c.span == 1) {
-            let items = self.items.len();
-            let measured = self.cell(c.node, UNBOUNDED, ctx);
-            self.items.truncate(items);
-            let w = measured.lines.iter().map(line_width).max().unwrap_or(0);
-            natural[c.col] = natural[c.col].max(w);
-        }
-        let widths = distribute(&natural, room);
-        let outer = framed.then(|| self.open_frame());
-        let mut frame = Frame::default();
-
-        for (y, (tr, row)) in row_nodes.iter().zip(&rows).enumerate() {
-            if let Some(id) = attr(*tr, "id") {
-                self.out.anchor(id);
-            }
-            let mut rendered = Vec::new();
-            for c in row {
-                let w = widths[c.col..c.col + c.span].iter().sum::<usize>() + gap * (c.span - 1);
-                rendered.push((c.col, w, self.cell(c.node, w.max(1), ctx)));
-            }
-            let base = self.out.lines.len() + (self.out.blank.is_some() && !self.out.lines.is_empty()) as usize;
-            for (_, _, cell) in &mut rendered {
-                self.out.anchors.extend(cell.anchors.drain(..).map(|(n, l)| (n, l + base)));
-            }
-            let indent = self.out.width - self.out.avail().min(self.out.width);
-            for (col, _, cell) in &mut rendered {
-                let left = indent + widths[..*col].iter().sum::<usize>() + gap * *col;
-                let moved = cell.pictures.drain(..).map(|p| Picture { line: p.line + base, col: p.col + left, ..p });
-                self.out.pictures.extend(moved);
-            }
-            let height = rendered.iter().map(|(_, _, c)| c.lines.len()).max().unwrap_or(0);
-            let dim = Style::new().fg(Color::DarkGray);
-            for i in 0..height {
-                let mut line = Line::new();
-                let mut x = 0;
-                for (col, w, cell) in &rendered {
-                    let start = widths[..*col].iter().sum::<usize>() + gap * col;
-                    let padding = start.saturating_sub(x);
-                    if header && *col > 0 && padding >= gap {
-                        push_str(&mut line, &" ".repeat(padding - 2), Style::default(), None);
-                        push_str(&mut line, "│ ", dim, None);
-                    } else {
-                        push_str(&mut line, &" ".repeat(padding), Style::default(), None);
-                    }
-                    x = x.max(start);
-                    if let Some(content) = cell.lines.get(i) {
-                        x += line_width(content).min(*w);
-                        line.extend(content.iter().cloned());
-                    }
-                }
-                self.out.push_line(line);
-            }
-            if header && y == 0 && (!framed || rows.len() > 1) {
-                frame.rule = Some(self.out.lines.len());
-                let rule = widths.iter().map(|w| "─".repeat(*w)).collect::<Vec<_>>().join("─┼─");
-                self.out.push_line(vec![Span { text: rule, style: dim, item: None }]);
-            }
-        }
-        if let Some(outer) = outer {
-            let ticks = |row: Option<&Vec<Cell>>| -> Vec<usize> {
-                let starts = row.into_iter().flatten().filter(|c| c.col > 0);
-                starts.map(|c| widths[..c.col].iter().sum::<usize>() + gap * c.col - 2).collect()
-            };
-            frame.top = ticks(rows.first());
-            frame.bottom = ticks(rows.last());
-            self.close_frame(outer, frame);
-        }
-        self.out.margin();
-    }
 }
 
 /// Začátek textu, který se vejde do dané šířky, a jeho skutečná šířka.
@@ -1023,51 +750,6 @@ fn image_source<'a>(node: NodeRef<'a, Node>) -> Option<&'a str> {
         .chain(attr(node, "src"))
         .chain(attr(node, "srcset").or(attr(node, "data-srcset")).and_then(first_of))
         .find(|s| !s.trim().is_empty() && !s.starts_with("data:"))
-}
-
-/// Rozmístí buňky do sloupců s ohledem na colspan a rowspan.
-fn grid<'a>(rows: &[NodeRef<'a, Node>]) -> (Vec<Vec<Cell<'a>>>, usize) {
-    let mut occupied: Vec<usize> = Vec::new();
-    let mut cols = 0;
-    let mut out = Vec::new();
-    for tr in rows {
-        let mut col = 0;
-        let mut row = Vec::new();
-        let mut next = vec![0; occupied.len()];
-        for (i, left) in occupied.iter().enumerate() {
-            next[i] = left.saturating_sub(1);
-        }
-        for node in tr.children().filter(|n| matches!(tag(*n), "td" | "th")) {
-            let number = |name, max| attr(node, name).and_then(|s| s.trim().parse().ok()).unwrap_or(1usize).clamp(1, max);
-            let (span, down) = (number("colspan", 50), number("rowspan", 1000));
-            while occupied.get(col).is_some_and(|left| *left > 0) {
-                col += 1;
-            }
-            if next.len() < col + span {
-                next.resize(col + span, 0);
-            }
-            next[col..col + span].iter_mut().for_each(|n| *n = (*n).max(down - 1));
-            row.push(Cell { node, col, span });
-            col += span;
-            cols = cols.max(col);
-        }
-        occupied = next;
-        out.push(row);
-    }
-    (out, cols)
-}
-
-/// Úzké sloupce dostanou, co potřebují, zbytek se rozdělí mezi široké.
-fn distribute(natural: &[usize], room: usize) -> Vec<usize> {
-    let mut order: Vec<usize> = (0..natural.len()).collect();
-    order.sort_by_key(|&i| natural[i]);
-    let mut widths = vec![0; natural.len()];
-    let mut left = room;
-    for (done, &i) in order.iter().enumerate() {
-        widths[i] = natural[i].min(left / (natural.len() - done));
-        left -= widths[i];
-    }
-    widths
 }
 
 #[cfg(test)]
@@ -1274,6 +956,24 @@ mod tests {
     }
 
     #[test]
+    fn embedded_drawings_are_pictures() {
+        let html = "<p>a</p><svg width=100 height=40><title>Graf</title><text>x</text></svg><svg width=20 height=20><title>Ikona</title></svg>
+            <a href=/x><svg width=100 height=40></svg></a>";
+        let page = page(html);
+        let draw = |known| {
+            let lookup = move |_: &Url| known;
+            render(&page, 40, Some(&Sizes { font: (10, 20), lookup: &lookup }), false, None)
+        };
+        assert_eq!(text(html, 40), ["a", "", "[Graf]"]);
+        let waiting = draw(Known::Unknown);
+        assert_eq!((waiting.wanted.len(), waiting.pictures.len()), (2, 0));
+        assert!(waiting.wanted.iter().all(|u| u.scheme() == "svg"));
+        let ready = draw(Known::Ready(100, 40));
+        assert_eq!((ready.pictures.len(), ready.pictures[0].item, ready.pictures[1].item), (2, None, Some(0)));
+        assert_eq!(waiting.items, ready.items);
+    }
+
+    #[test]
     fn frames_are_links() {
         let html = "<html><head><title>T</title></head><frameset cols='1,2'><frame src=/menu name=menu><frameset>
             <frame src=/obsah title=Obsah><frame></frameset><noframes><p>Neumí <b>rámy</b></p></noframes></frameset></html>";
@@ -1294,24 +994,69 @@ mod tests {
         assert_eq!(colors.iter().collect::<HashSet<_>>().len(), 6);
     }
 
+    /// Úroveň, text a řádek nadpisů v osnově.
+    fn headings(html: &str, width: usize, images: Option<&Sizes>) -> Vec<(u8, String, usize)> {
+        let l = render(&page(html), width, images, true, None);
+        l.headings.into_iter().map(|h| (h.level, h.text, h.line)).collect()
+    }
+
+    #[test]
+    fn collects_headings() {
+        let entry = |level, text: &str, line| (level, text.to_string(), line);
+        let html = "<h1>Úvod</h1><p>text</p><h3>Dlouhý  nadpis <i>přes</i> řádky</h3><h2> </h2><h2 hidden>skrytý</h2><h2>C#</h2>";
+        assert_eq!(headings(html, 80, None), [entry(1, "Úvod", 0), entry(3, "Dlouhý nadpis přes řádky", 4), entry(2, "C#", 6)]);
+        assert_eq!(headings(html, 15, None), [entry(1, "Úvod", 0), entry(3, "Dlouhý nadpis přes řádky", 4), entry(2, "C#", 7)]);
+        assert_eq!(headings("<h2>nejneobhospodařovávatelnějšímu\u{30a}</h2>", 12, None)[0].1, "nejneobhospodařovávatelnějšímu\u{30a}");
+        // Odrážky, citace, rámečky a buňky.
+        let nested = "<ul><li><h3>a b</h3></ul><blockquote><h3>c</h3></blockquote><fieldset><legend>x</legend><h4>d</h4></fieldset>
+            <table><tr><th>A<th>B<tr><td>1<td><h5>e</h5></table>";
+        assert_eq!(
+            headings(nested, 60, None),
+            [entry(3, "a b", 0), entry(3, "c", 2), entry(4, "d", 5), entry(5, "e", 11)]
+        );
+    }
+
+    #[test]
+    fn headings_leave_out_links_to_themselves() {
+        let long = "<h2>Nadpis<a href=#k aria-label='Přímý odkaz na nadpis'></a></h2>";
+        for html in ["<h2>Nadpis<a href='#k'>¶</a></h2>", "<h2><a href='/x#k'>#</a> Nadpis</h2>", "<h2><a href='#k'>Nadpis</a></h2>", long] {
+            for width in [16, 60] {
+                assert_eq!(headings(html, width, None), [(2, "Nadpis".to_string(), 0)], "{html}");
+            }
+        }
+    }
+
+    #[test]
+    fn headings_name_pictures() {
+        let sizes = Sizes { font: (10, 20), lookup: &|_| Known::Ready(100, 40) };
+        let html = "<p>x</p><h1><a href=/><img src=/logo.png alt=' Logo '></a></h1><h2><img src=/a.png></h2>";
+        // V osnově je totéž, ať už je obrázek stažený, nebo ne.
+        for images in [None, Some(&sizes)] {
+            assert_eq!(headings(html, 60, images), [(1, "[Logo]".to_string(), 2)]);
+        }
+    }
+
     #[test]
     fn style_page_shows_everything() {
-        let page = page(&crate::app::static_page("style").unwrap());
-        // Značky, se kterými `walk` zachází zvlášť. Nová sem i na ukázkovou stránku patří také.
-        let tags = "a address audio b blockquote br button caption cite code dd del details dfn dl dt em embed fieldset
-            figcaption figure form h1 h2 h3 h4 h5 h6 hr i iframe img input ins kbd legend li mark menu object ol p pre s samp select
-            strike strong summary table tbody td textarea tfoot th thead tr tt u ul var video x-noscript";
-        for name in tags.split_whitespace() {
-            assert!(page.html.tree.root().descendants().any(|n| tag(n) == name), "chybí <{name}>");
-        }
-        let sizes = Sizes { font: (10, 20), lookup: &|_| Known::Ready(100, 40) };
-        for width in [10, 24, 40, 80, 120] {
-            let l = render(&page, width, Some(&sizes), true, None);
-            assert!(l.positions.iter().all(Option::is_some));
-            assert!(l.lines.iter().all(|l| line_width(l) <= width && !line_text(l).contains("CHYBA")), "{width}");
-            // Každý vnitřní odkaz má kam vést.
-            let targets = l.items.iter().filter_map(|i| if let Item::Link(h) = i { h.strip_prefix('#') } else { None });
-            assert!(targets.into_iter().all(|t| l.anchors.contains_key(t)));
+        for choice in [1, 2] {
+            crate::texts::choose(choice);
+            let page = page(&crate::pages::static_page("style").unwrap());
+            // Značky, se kterými `walk` zachází zvlášť. Nová sem i na ukázkovou stránku patří také.
+            let tags = "a address audio b blockquote br button caption cite code dd del details dfn dl dt em embed fieldset
+                figcaption figure form h1 h2 h3 h4 h5 h6 hr i iframe img input ins kbd legend li mark menu object ol p pre s samp select
+                strike strong summary table tbody td textarea tfoot th thead tr tt u ul var video x-noscript";
+            for name in tags.split_whitespace() {
+                assert!(page.html.tree.root().descendants().any(|n| tag(n) == name), "chybí <{name}>");
+            }
+            let sizes = Sizes { font: (10, 20), lookup: &|_| Known::Ready(100, 40) };
+            for width in [10, 24, 40, 80, 120] {
+                let l = render(&page, width, Some(&sizes), true, None);
+                assert!(l.positions.iter().all(Option::is_some));
+                assert!(l.lines.iter().all(|l| line_width(l) <= width && !line_text(l).contains("CHYBA") && !line_text(l).contains("MISTAKE")), "{width}");
+                // Každý vnitřní odkaz má kam vést.
+                let targets = l.items.iter().filter_map(|i| if let Item::Link(h) = i { h.strip_prefix('#') } else { None });
+                assert!(targets.into_iter().all(|t| l.anchors.contains_key(t)));
+            }
         }
     }
 

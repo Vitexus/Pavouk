@@ -5,8 +5,7 @@
 
 use std::io::{BufRead, BufReader, ErrorKind};
 use std::net::TcpStream;
-use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,6 +18,9 @@ use tungstenite::{Message, WebSocket};
 use url::Url;
 
 use crate::net::Response;
+use crate::platform;
+use crate::storage;
+use crate::texts::t;
 
 /// Po této době bez použití se Firefox ukončí, aby nezabíral paměť.
 const IDLE: Duration = Duration::from_secs(180);
@@ -125,15 +127,93 @@ fn work(rx: Receiver<Job>) {
     }
 }
 
+fn not_prepared(e: std::io::Error) -> String {
+    (t().firefox.not_prepared)(&e)
+}
+
+/// Připraví složku s jednorázovým profilem.
+fn create_profile() -> Result<PathBuf, String> {
+    let dirs = storage::dirs().ok_or(t().storage.no_home)?;
+    storage::remove_stale(dirs.cache_dir(), "firefox-");
+    let profile = dirs.cache_dir().join(format!("firefox-{}", std::process::id()));
+    let downloads = profile.join("downloads");
+    std::fs::create_dir_all(&downloads).map_err(not_prepared)?;
+    let dir = json!(downloads.to_string_lossy());
+    let prefs = format!("{PREFS}user_pref(\"browser.download.dir\", {dir});\n");
+    std::fs::write(profile.join("user.js"), prefs).map_err(not_prepared)?;
+    Ok(profile)
+}
+
+fn connect(address: &str) -> Result<WebSocket<TcpStream>, String> {
+    let fail = |e: String| (t().firefox.not_connected)(&e);
+    let stream = TcpStream::connect(address).map_err(|e| fail(e.to_string()))?;
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    stream.set_read_timeout(Some(Duration::from_secs(10))).map_err(not_prepared)?;
+    let (socket, _) = tungstenite::client(format!("ws://{address}/session"), stream).map_err(|e| fail(e.to_string()))?;
+    // Krátké čekání při čtení, aby šlo načítání kdykoli zrušit.
+    socket.get_ref().set_read_timeout(Some(TICK)).map_err(not_prepared)?;
+    Ok(socket)
+}
+
 /// Proces s jednorázovým profilem. Při zahození se ukončí a profil se smaže.
 struct Process {
     child: Child,
+    leash: platform::Leash,
     profile: PathBuf,
+}
+
+impl Process {
+    fn start(profile: PathBuf) -> Result<Self, String> {
+        let mut command = Command::new(platform::firefox_program());
+        command
+            .args(["--headless", "--no-remote", "--remote-debugging-port=0", "--profile"])
+            .arg(&profile)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        platform::isolate_firefox(&mut command, &profile).map_err(not_prepared)?;
+        let mut child = command.spawn().map_err(|e| {
+            let _ = std::fs::remove_dir_all(&profile);
+            if e.kind() == ErrorKind::NotFound { t().firefox.not_installed.to_string() } else { not_prepared(e) }
+        })?;
+        match platform::Leash::new(&child) {
+            Ok(leash) => Ok(Self { child, leash, profile }),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = std::fs::remove_dir_all(&profile);
+                Err(not_prepared(e))
+            }
+        }
+    }
+
+    /// Počká, až Firefox oznámí, na jaké adrese poslouchá.
+    fn address(&mut self, cancel: &AtomicBool, deadline: Instant) -> Result<String, String> {
+        // Výstup je nutné číst pořád, jinak by se Firefox zasekl na plné rouře.
+        let stderr = self.child.stderr.take().ok_or(t().firefox.no_output)?;
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).split(b'\n').map_while(Result::ok) {
+                let line = String::from_utf8_lossy(&line);
+                if let Some((_, address)) = line.split_once("WebDriver BiDi listening on ws://") {
+                    let _ = tx.send(address.trim().to_string());
+                }
+            }
+        });
+        loop {
+            match rx.recv_timeout(TICK) {
+                Ok(address) => return Ok(address),
+                Err(RecvTimeoutError::Disconnected) => return Err(t().firefox.not_started.into()),
+                Err(RecvTimeoutError::Timeout) => check(cancel, deadline)?,
+            }
+        }
+    }
 }
 
 impl Drop for Process {
     fn drop(&mut self) {
         let _ = self.child.kill();
+        self.leash.kill();
         let _ = self.child.wait();
         // Procesy pro obsah stránek končí o chvilku později a ještě mohou zapisovat.
         for _ in 0..20 {
@@ -154,81 +234,10 @@ struct Firefox {
 
 impl Firefox {
     fn start(cancel: &AtomicBool) -> Result<Self, String> {
-        let fail = |e: std::io::Error| format!("Firefox se nepodařilo připravit: {e}");
-        let cache = directories::ProjectDirs::from("", "", "pavouk")
-            .ok_or("Neznámý domovský adresář")?
-            .cache_dir()
-            .to_path_buf();
-        remove_stale(&cache, "firefox-");
-        let profile = cache.join(format!("firefox-{}", std::process::id()));
-        let downloads = profile.join("downloads");
-        std::fs::create_dir_all(&downloads).map_err(fail)?;
-        let dir = json!(downloads.to_string_lossy());
-        let prefs = format!("{PREFS}user_pref(\"browser.download.dir\", {dir});\n");
-        std::fs::write(profile.join("user.js"), prefs).map_err(fail)?;
-
-        let mut command = Command::new(firefox_program());
-        command
-            .args(["--headless", "--no-remote", "--remote-debugging-port=0", "--profile"])
-            .arg(&profile)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .process_group(0);
-        // Firefox i s vlastním profilem čte profiles.ini uživatele. K datům jiných aplikací ale macOS
-        // terminál bez povolení nepustí a Firefox by skončil, proto dostane jednorázový domov.
-        #[cfg(target_os = "macos")]
-        {
-            let home = profile.join("home");
-            std::fs::create_dir_all(home.join("Library/Application Support")).map_err(fail)?;
-            command.env("CFFIXED_USER_HOME", home);
-        }
-        // SAFETY: mezi fork a exec se volá jen prctl, což je bezpečné systémové volání.
-        #[cfg(target_os = "linux")]
-        unsafe {
-            command.pre_exec(|| {
-                // Firefox skončí, i když Pavouka zabije třeba zavření terminálu.
-                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) == -1 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-        let child = command.spawn().map_err(|e| {
-            let _ = std::fs::remove_dir_all(&profile);
-            if e.kind() == ErrorKind::NotFound { "Firefox není nainstalovaný".to_string() } else { fail(e) }
-        })?;
-        let mut process = Process { child, profile };
-
-        // Výstup je nutné číst pořád, jinak by se Firefox zasekl na plné rouře.
-        let stderr = process.child.stderr.take().ok_or("Chybí výstup Firefoxu")?;
-        let (tx, rx) = channel();
-        std::thread::spawn(move || {
-            for line in BufReader::new(stderr).split(b'\n').map_while(Result::ok) {
-                let line = String::from_utf8_lossy(&line);
-                if let Some((_, address)) = line.split_once("WebDriver BiDi listening on ws://") {
-                    let _ = tx.send(address.trim().to_string());
-                }
-            }
-        });
+        let mut process = Process::start(create_profile()?)?;
         let deadline = Instant::now() + START_TIMEOUT;
-        let address = loop {
-            match rx.recv_timeout(TICK) {
-                Ok(address) => break address,
-                Err(RecvTimeoutError::Disconnected) => return Err("Firefox se nepodařilo spustit".into()),
-                Err(RecvTimeoutError::Timeout) => check(cancel, deadline)?,
-            }
-        };
-
-        let connect = |e: String| format!("K Firefoxu se nepodařilo připojit: {e}");
-        let stream = TcpStream::connect(&address).map_err(|e| connect(e.to_string()))?;
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
-        stream.set_read_timeout(Some(Duration::from_secs(10))).map_err(fail)?;
-        let (socket, _) =
-            tungstenite::client(format!("ws://{address}/session"), stream).map_err(|e| connect(e.to_string()))?;
-        // Krátké čekání při čtení, aby šlo načítání kdykoli zrušit.
-        socket.get_ref().set_read_timeout(Some(TICK)).map_err(fail)?;
-        let mut firefox = Self { socket, process, next_id: 0, broken: false };
+        let address = process.address(cancel, deadline)?;
+        let mut firefox = Self { socket: connect(&address)?, process, next_id: 0, broken: false };
         let caps = json!({"capabilities": {"alwaysMatch": {"unhandledPromptBehavior": {"default": "dismiss"}}}});
         firefox.call("session.new", caps, cancel, deadline)?;
         Ok(firefox)
@@ -243,7 +252,7 @@ impl Firefox {
         let text = json!({"id": self.next_id, "method": method, "params": params}).to_string();
         self.socket.send(Message::text(text)).map_err(|e| {
             self.broken = true;
-            format!("Spojení s Firefoxem selhalo: {e}")
+            (t().firefox.connection_failed)(&e)
         })?;
         Ok(self.next_id)
     }
@@ -259,7 +268,7 @@ impl Firefox {
                 }
                 Err(e) => {
                     self.broken = true;
-                    return Err(format!("Spojení s Firefoxem selhalo: {e}"));
+                    return Err((t().firefox.connection_failed)(&e));
                 }
             };
             let Message::Text(text) = message else { continue };
@@ -269,7 +278,7 @@ impl Firefox {
                 continue;
             }
             if value["type"] == "error" {
-                let reason = value["message"].as_str().or(value["error"].as_str()).unwrap_or("neznámá chyba");
+                let reason = value["message"].as_str().or(value["error"].as_str()).unwrap_or(t().firefox.unknown_error);
                 return Err(format!("Firefox: {}", reason.lines().next().unwrap_or("")));
             }
             return Ok(value["result"].take());
@@ -279,7 +288,7 @@ impl Firefox {
     fn load(&mut self, url: &Url, cancel: &AtomicBool) -> Result<Response, String> {
         let deadline = Instant::now() + LOAD_TIMEOUT;
         let tab = self.call("browsingContext.create", json!({"type": "tab"}), cancel, deadline)?;
-        let context = tab["context"].as_str().ok_or("Firefox neotevřel panel")?.to_string();
+        let context = tab["context"].as_str().ok_or(t().firefox.no_tab)?.to_string();
         let result = self.load_in(&context, url, cancel, deadline);
         // Panel se zavře i po chybě nebo zrušení. Na odpověď se nečeká.
         let _ = self.send("browsingContext.close", json!({"context": context}));
@@ -304,7 +313,7 @@ impl Firefox {
         }
 
         let text = self.evaluate(tab, SNAPSHOT, cancel, deadline)?;
-        let snapshot: Value = serde_json::from_str(&text).map_err(|e| format!("Neplatná odpověď Firefoxu: {e}"))?;
+        let snapshot: Value = serde_json::from_str(&text).map_err(|e| (t().firefox.invalid_answer)(&e))?;
         Ok(Response {
             url: snapshot["url"].as_str().and_then(|u| Url::parse(u).ok()).unwrap_or_else(|| url.clone()),
             status: snapshot["status"].as_u64().unwrap_or(200) as u16,
@@ -323,71 +332,17 @@ impl Firefox {
         let result = self.call("script.evaluate", params, cancel, deadline)?;
         match result["result"]["value"].as_str() {
             Some(text) => Ok(text.to_string()),
-            None => Err(format!("Skript ve Firefoxu selhal: {}", result["exceptionDetails"]["text"])),
+            None => Err((t().firefox.script_failed)(&result["exceptionDetails"]["text"])),
         }
     }
 }
 
 fn check(cancel: &AtomicBool, deadline: Instant) -> Result<(), String> {
     if cancel.load(Ordering::Relaxed) {
-        Err("Načítání zrušeno".into())
+        Err(t().messages.loading_cancelled.into())
     } else if Instant::now() > deadline {
-        Err("Firefox neodpověděl včas".into())
+        Err(t().firefox.timeout.into())
     } else {
         Ok(())
-    }
-}
-
-/// Na macOS Firefox nebývá v PATH, proto se nejdřív hledá mezi aplikacemi.
-fn firefox_program() -> PathBuf {
-    #[cfg(target_os = "macos")]
-    {
-        const APP: &str = "Applications/Firefox.app/Contents/MacOS/firefox";
-        let home = directories::BaseDirs::new().map(|d| d.home_dir().join(APP));
-        if let Some(path) = [Some(Path::new("/").join(APP)), home].into_iter().flatten().find(|p| p.exists()) {
-            return path;
-        }
-    }
-    PathBuf::from("firefox")
-}
-
-fn process_exists(pid: i32) -> bool {
-    // SAFETY: signál 0 nic neposílá, jen ověří, že proces existuje.
-    let sent = unsafe { libc::kill(pid, 0) } == 0;
-    // EPERM znamená, že proces běží, ale patří někomu jinému.
-    sent || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-}
-
-/// Smaže složky pojmenované číslem procesu, které zbyly po násilně ukončeném Pavoukovi.
-pub fn remove_stale(cache: &Path, prefix: &str) {
-    for entry in std::fs::read_dir(cache).into_iter().flatten().flatten() {
-        let name = entry.file_name();
-        let pid = name.to_str().and_then(|n| n.strip_prefix(prefix)).and_then(|p| p.parse::<i32>().ok());
-        if pid.is_some_and(|pid| !process_exists(pid)) {
-            let _ = std::fs::remove_dir_all(entry.path());
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn removes_only_stale_profiles() {
-        let mut child = Command::new("true").spawn().unwrap();
-        let dead = child.id();
-        child.wait().unwrap();
-
-        let cache = std::env::temp_dir().join(format!("pavouk-test-profiles-{}", std::process::id()));
-        let running = cache.join(format!("firefox-{}", std::process::id()));
-        let stale = cache.join(format!("firefox-{dead}"));
-        std::fs::create_dir_all(&running).unwrap();
-        std::fs::create_dir_all(&stale).unwrap();
-
-        remove_stale(&cache, "firefox-");
-        let result = (running.exists(), stale.exists());
-        std::fs::remove_dir_all(&cache).unwrap();
-        assert_eq!(result, (true, false));
     }
 }

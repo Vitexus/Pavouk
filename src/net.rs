@@ -11,6 +11,12 @@ use ureq::ResponseExt;
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 use url::Url;
 
+use crate::engines::Engines;
+use crate::feed;
+use crate::markdown;
+use crate::pages::{binary_notice, escape, image_page};
+use crate::texts::t;
+
 const MAX_BODY: u64 = 10 * 1024 * 1024;
 const MAX_PDF: u64 = 200 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 10;
@@ -19,7 +25,9 @@ const TIMEOUT: Option<Duration> = Some(Duration::from_secs(30));
 const PDF_TIMEOUT: Option<Duration> = Some(Duration::from_secs(600));
 #[cfg(target_os = "macos")]
 const USER_AGENT: &str = concat!("Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15) pavouk/", env!("CARGO_PKG_VERSION"));
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+const USER_AGENT: &str = concat!("Mozilla/5.0 (Windows NT 10.0; Win64; x64) pavouk/", env!("CARGO_PKG_VERSION"));
+#[cfg(not(any(target_os = "macos", windows)))]
 const USER_AGENT: &str = concat!("Mozilla/5.0 (X11; Linux x86_64) pavouk/", env!("CARGO_PKG_VERSION"));
 
 #[derive(Clone, Debug, PartialEq)]
@@ -65,67 +73,13 @@ pub fn fetch(agent: &ureq::Agent, req: &Request, documents: bool, cancel: &Atomi
     match req.url.scheme() {
         "http" | "https" => fetch_http(agent, req, documents, cancel),
         "file" => fetch_file(&req.url),
-        other => Err(format!("Schéma „{other}:“ neumím otevřít")),
+        other => Err((t().net.unknown_scheme)(&other)),
     }
 }
 
 fn fetch_http(agent: &ureq::Agent, req: &Request, documents: bool, cancel: &AtomicBool) -> Result<Response, String> {
-    let accept = "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.5";
-    let lang = "cs,en;q=0.7";
     let limit = if documents { PDF_TIMEOUT } else { TIMEOUT };
-    let send = |target: &Url, post: Option<&Vec<(String, String)>>| match post {
-        None => agent
-            .get(target.as_str())
-            .config()
-            .timeout_global(limit)
-            .timeout_connect(TIMEOUT)
-            .timeout_recv_response(TIMEOUT)
-            .timeout_per_read(TIMEOUT)
-            .build()
-            .header("Accept", accept)
-            .header("Accept-Language", lang)
-            .call(),
-        Some(fields) => agent
-            .post(target.as_str())
-            .config()
-            .timeout_global(limit)
-            .timeout_connect(TIMEOUT)
-            .timeout_recv_response(TIMEOUT)
-            .timeout_per_read(TIMEOUT)
-            .max_redirects(0)
-            .max_redirects_will_error(false)
-            .build()
-            .header("Accept", accept)
-            .header("Accept-Language", lang)
-            .send_form(fields.iter().map(|(k, v)| (k.as_str(), v.as_str()))),
-    };
-    let (mut target, mut post) = (req.url.clone(), req.post.as_ref());
-    let mut redirects = 0;
-    let mut res = loop {
-        let fragment = target.fragment().map(str::to_string);
-        target.set_fragment(None);
-        let res = send(&target, post).map_err(|e| format!("Stránku se nepodařilo načíst: {e}"))?;
-        target.set_fragment(fragment.as_deref());
-        // Přesměrování po GET vyřídil už ureq. Odeslaný formulář ale zopakovat neumí, a to kódy 307 a 308 vyžadují.
-        let Some(next) = post.and_then(|_| redirect(&res, &target)) else { break res };
-        let next = next?;
-        redirects += 1;
-        if redirects > MAX_REDIRECTS {
-            return Err("Stránku se nepodařilo načíst: příliš mnoho přesměrování".into());
-        }
-        if cancel.load(Ordering::Relaxed) {
-            return Err("Načítání zrušeno".into());
-        }
-        if !matches!(res.status().as_u16(), 307 | 308) {
-            post = None;
-        }
-        target = next;
-    };
-
-    let mut url = Url::parse(&res.get_uri().to_string()).unwrap_or_else(|_| target.clone());
-    if url.fragment().is_none() {
-        url.set_fragment(target.fragment());
-    }
+    let (mut res, url) = follow(agent, req, limit, cancel)?;
     let status = res.status().as_u16();
     let content_type = res
         .headers()
@@ -146,12 +100,82 @@ fn fetch_http(agent: &ureq::Agent, req: &Request, documents: bool, cancel: &Atom
         });
         return Ok(Response { html: binary_notice(&url, &mime), url, status, pdf });
     }
-    let body = read_body(res.body_mut(), MAX_BODY, cancel).map_err(|e| format!("Chyba při stahování: {e}"))?;
+    let body = read_body(res.body_mut(), MAX_BODY, cancel).map_err(|e| (t().net.download_failed)(&e))?;
     Ok(Response { html: to_html(&body, &content_type, &url), url, status, pdf: None })
 }
 
+pub type HttpResponse = ureq::http::Response<ureq::Body>;
+
+/// Odešle požadavek a dojde až na konec přesměrování. Vrací i konečnou adresu s kotvou.
+fn follow(agent: &ureq::Agent, req: &Request, limit: Option<Duration>, cancel: &AtomicBool) -> Result<(HttpResponse, Url), String> {
+    let (mut target, mut post) = (req.url.clone(), req.post.as_deref());
+    let mut redirects = 0;
+    let res = loop {
+        let fragment = target.fragment().map(str::to_string);
+        target.set_fragment(None);
+        let res = send(agent, &target, post, limit).map_err(|e| (t().net.not_loaded)(&e))?;
+        target.set_fragment(fragment.as_deref());
+        // Přesměrování po GET vyřídil už ureq. Odeslaný formulář ale zopakovat neumí, a to kódy 307 a 308 vyžadují.
+        let Some(next) = post.and_then(|_| redirect(&res, &target)) else { break res };
+        let next = next?;
+        redirects += 1;
+        if redirects > MAX_REDIRECTS {
+            return Err(t().net.too_many_redirects.into());
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Err(t().messages.loading_cancelled.into());
+        }
+        if !matches!(res.status().as_u16(), 307 | 308) {
+            post = None;
+        }
+        target = next;
+    };
+    let mut url = Url::parse(&res.get_uri().to_string()).unwrap_or_else(|_| target.clone());
+    if url.fragment().is_none() {
+        url.set_fragment(target.fragment());
+    }
+    Ok((res, url))
+}
+
+/// Odešle jeden požadavek, s `post` jako formulář.
+fn send(agent: &ureq::Agent, url: &Url, post: Option<&[(String, String)]>, limit: Option<Duration>) -> Result<HttpResponse, ureq::Error> {
+    match post {
+        None => prepare(agent.get(url.as_str()), limit).call(),
+        Some(fields) => prepare(agent.post(url.as_str()), limit)
+            .config()
+            .max_redirects(0)
+            .max_redirects_will_error(false)
+            .build()
+            .send_form(fields.iter().map(|(k, v)| (k.as_str(), v.as_str()))),
+    }
+}
+
+/// Časové limity a hlavičky společné všem stránkám.
+fn prepare<Body>(request: ureq::RequestBuilder<Body>, limit: Option<Duration>) -> ureq::RequestBuilder<Body> {
+    limited(request, limit).header("Accept", "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.5")
+}
+
+/// Vyžádá si soubor ke stažení. Trvat smí libovolně dlouho, dokud data přicházejí.
+pub fn request_file(agent: &ureq::Agent, url: &Url) -> Result<HttpResponse, ureq::Error> {
+    let mut url = url.clone();
+    url.set_fragment(None);
+    // Bez komprese je předem známá velikost.
+    limited(agent.get(url.as_str()), None).header("Accept", "*/*").header("Accept-Encoding", "identity").call()
+}
+
+fn limited<Body>(request: ureq::RequestBuilder<Body>, limit: Option<Duration>) -> ureq::RequestBuilder<Body> {
+    request
+        .config()
+        .timeout_global(limit)
+        .timeout_connect(TIMEOUT)
+        .timeout_recv_response(TIMEOUT)
+        .timeout_per_read(TIMEOUT)
+        .build()
+        .header("Accept-Language", t().accept_language)
+}
+
 /// Kam odpověď na formulář přesměrovává, pokud vůbec. Bez vlastní kotvy zůstává ta původní.
-fn redirect(res: &ureq::http::Response<ureq::Body>, from: &Url) -> Option<Result<Url, String>> {
+fn redirect(res: &HttpResponse, from: &Url) -> Option<Result<Url, String>> {
     let status = res.status().as_u16();
     if !matches!(status, 301 | 302 | 303 | 307 | 308) {
         return None;
@@ -159,10 +183,10 @@ fn redirect(res: &ureq::http::Response<ureq::Body>, from: &Url) -> Option<Result
     // Některé weby posílají adresu s diakritikou bez zakódování.
     let location = String::from_utf8_lossy(res.headers().get("location")?.as_bytes()).into_owned();
     let Some(mut target) = from.join(&location).ok().filter(|u| matches!(u.scheme(), "http" | "https")) else {
-        return Some(Err("Server přesměroval na neplatnou adresu".into()));
+        return Some(Err(t().net.invalid_redirect.into()));
     };
     if matches!(status, 307 | 308) && from.scheme() == "https" && target.scheme() == "http" {
-        return Some(Err("Server chce vyplněný formulář přeposlat nešifrovaně, Pavouk ho proto dál neposlal".into()));
+        return Some(Err(t().net.unencrypted_form.into()));
     }
     if target.fragment().is_none() {
         target.set_fragment(from.fragment());
@@ -182,18 +206,18 @@ fn read_body(body: &mut ureq::Body, limit: u64, cancel: &AtomicBool) -> Result<V
             Err(e) => return Err(e.into()),
         }
     }
-    Err(io::Error::other("načítání zrušeno").into())
+    Err(io::Error::other(t().net.download_cancelled).into())
 }
 
 fn fetch_file(url: &Url) -> Result<Response, String> {
-    let path = url.to_file_path().map_err(|_| "Neplatná cesta k souboru".to_string())?;
+    let path = url.to_file_path().map_err(|_| t().storage.invalid_path.to_string())?;
     let err = |e: std::io::Error| format!("{}: {e}", path.display());
     let meta = std::fs::metadata(&path).map_err(err)?;
     if !meta.is_file() {
-        return Err(format!("{} není soubor", path.display()));
+        return Err((t().net.not_file)(&path.display()));
     }
     let extension = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-    if matches!(extension.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp") {
+    if matches!(extension.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg") {
         return Ok(Response { url: url.clone(), status: 200, html: image_page(url), pdf: None });
     }
     if extension == "pdf" {
@@ -201,7 +225,7 @@ fn fetch_file(url: &Url) -> Result<Response, String> {
         return Ok(Response { url: url.clone(), status: 200, html, pdf: Some(Vec::new()) });
     }
     if meta.len() > MAX_BODY {
-        return Err("Soubor je příliš velký (limit 10 MB)".into());
+        return Err(t().net.file_too_big.into());
     }
     let body = std::fs::read(&path).map_err(err)?;
     let is_html = matches!(extension.as_str(), "html" | "htm" | "xhtml");
@@ -210,15 +234,7 @@ fn fetch_file(url: &Url) -> Result<Response, String> {
 }
 
 fn is_image(mime: &str) -> bool {
-    matches!(mime, "image/png" | "image/jpeg" | "image/gif" | "image/webp")
-}
-
-/// Samotný obrázek se zobrazí jako stránka, která ho obsahuje.
-fn image_page(url: &Url) -> String {
-    let name = url.path_segments().and_then(|mut s| s.next_back()).unwrap_or("");
-    let name = percent_encoding::percent_decode_str(name).decode_utf8_lossy();
-    let name = escape(if name.is_empty() { "Obrázek" } else { &name });
-    format!("<title>{name}</title><img src=\"{}\" alt=\"{name}\">", escape(url.as_str()))
+    matches!(mime, "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/svg+xml")
 }
 
 /// Logo na domovskou stránku.
@@ -238,7 +254,7 @@ pub fn fetch_image(agent: &ureq::Agent, url: &Url, referer: Option<&str>) -> Opt
         let meta = std::fs::metadata(&path).ok()?;
         return if meta.is_file() && meta.len() <= MAX_BODY { std::fs::read(path).ok() } else { None };
     }
-    let mut request = agent.get(url.as_str()).header("Accept", "image/webp,image/png,image/jpeg,image/gif;q=0.8");
+    let mut request = agent.get(url.as_str()).header("Accept", "image/webp,image/png,image/jpeg,image/svg+xml,image/gif;q=0.8");
     if let Some(referer) = referer {
         request = request.header("Referer", referer);
     }
@@ -249,7 +265,7 @@ pub fn fetch_image(agent: &ureq::Agent, url: &Url, referer: Option<&str>) -> Opt
     res.body_mut().with_config().limit(MAX_BODY).read_to_vec().ok()
 }
 
-fn mime_of(content_type: &str) -> String {
+pub fn mime_of(content_type: &str) -> String {
     content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase()
 }
 
@@ -267,6 +283,13 @@ pub fn has_pdf_extension(url: &Url) -> bool {
     url.path().to_ascii_lowercase().ends_with(".pdf")
 }
 
+/// Servery markdown často posílají jako prostý text. Stránka v HTML o takovém souboru, třeba na GitHubu, markdown není.
+fn is_markdown(mime: &str, url: &Url) -> bool {
+    let path = url.path().to_ascii_lowercase();
+    let extension = path.ends_with(".md") || path.ends_with(".markdown");
+    matches!(mime, "text/markdown" | "text/x-markdown") || mime == "text/plain" && extension
+}
+
 fn is_textual(mime: &str) -> bool {
     is_html(mime)
         || mime.starts_with("text/")
@@ -277,26 +300,17 @@ fn is_textual(mime: &str) -> bool {
 
 fn to_html(body: &[u8], content_type: &str, url: &Url) -> String {
     let text = decode(body, content_type, url);
-    if is_html(&mime_of(content_type)) {
+    let mime = mime_of(content_type);
+    if let Some(list) = feed::page(&text, url) {
+        list
+    } else if is_html(&mime) {
         text
+    } else if is_markdown(&mime, url) {
+        markdown::page(&text, url)
     } else {
         // Parser zahodí první nový řádek v <pre>, proto ho přidáváme navíc.
         format!("<pre>\n{}</pre>", escape(&text))
     }
-}
-
-fn binary_notice(url: &Url, mime: &str) -> String {
-    format!(
-        "<title>Netextový obsah</title><h1>Netextový obsah</h1>\
-         <p>Typ <b>{}</b> neumím v terminálu zobrazit.</p>\
-         <p>Klávesami <b>gx</b> ho otevřeš ve výchozí aplikaci: {}</p>",
-        escape(mime),
-        escape(url.as_str())
-    )
-}
-
-pub fn escape(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
 /// Určí kódování: BOM, hlavička, `<meta>` nebo `<?xml?>`, platné UTF-8, a nakonec odhad podle domény.
@@ -346,9 +360,9 @@ fn label_after(s: &str, key: &str) -> Option<String> {
 }
 
 /// Vstup z příkazové řádky. Na rozdíl od adresního řádku má přednost existující soubor, i když vypadá jako adresa.
-pub fn parse_argument(input: impl AsRef<OsStr>) -> Option<Url> {
+pub fn parse_argument(input: impl AsRef<OsStr>, engines: &Engines) -> Option<Url> {
     let path = Path::new(&input);
-    if path.is_file() { file_url(path) } else { parse_input(&path.to_string_lossy()) }
+    if path.is_file() { file_url(path) } else { parse_input(&path.to_string_lossy(), engines) }
 }
 
 fn file_url(path: &Path) -> Option<Url> {
@@ -357,14 +371,24 @@ fn file_url(path: &Path) -> Option<Url> {
     Url::parse(url.as_str()).ok()
 }
 
-/// Vstup z adresního řádku: adresa, cesta k souboru, nebo hledaný výraz.
-pub fn parse_input(input: &str) -> Option<Url> {
+/// Cesta zapsaná jako na Windows, například `C:\a.html`, `..\a.html` nebo `\\server\a.html`.
+fn is_windows_path(input: &str) -> bool {
+    let drive = matches!(input.as_bytes(), [letter, b':', b'/' | b'\\', ..] if letter.is_ascii_alphabetic());
+    drive || [r"\", r".\", r"..\", r"~\"].iter().any(|p| input.starts_with(p))
+}
+
+/// Vstup z adresního řádku: adresa, cesta k souboru, nebo hledaný výraz, případně se zkratkou vyhledávače.
+pub fn parse_input(input: &str, engines: &Engines) -> Option<Url> {
     let input = input.trim();
     if input.is_empty() {
         return None;
     }
-    if ["/", "./", "../", "~/"].iter().any(|p| input.starts_with(p)) {
-        return match input.strip_prefix("~/") {
+    if let Some(url) = engines.shortcut(input) {
+        return Some(url);
+    }
+    let path = ["/", "./", "../", "~/"].iter().any(|p| input.starts_with(p)) || cfg!(windows) && is_windows_path(input);
+    if path {
+        return match input.strip_prefix("~/").or_else(|| input.strip_prefix(r"~\")) {
             Some(rest) => file_url(&directories::BaseDirs::new()?.home_dir().join(rest)),
             None => file_url(Path::new(input)),
         };
@@ -384,7 +408,7 @@ pub fn parse_input(input: &str) -> Option<Url> {
             return Some(u);
         }
     }
-    Url::parse_with_params("https://html.duckduckgo.com/html/", [("q", input)]).ok()
+    engines.search(input)
 }
 
 #[cfg(test)]
@@ -429,14 +453,27 @@ mod tests {
 
     #[test]
     fn address_bar() {
-        let p = |s| parse_input(s).unwrap().to_string();
+        let p = |s| parse_input(s, &Engines::default()).unwrap().to_string();
         assert_eq!(p("example.com/a"), "https://example.com/a");
         assert_eq!(p("localhost:8000"), "http://localhost:8000/");
         assert_eq!(p("http://x.cz"), "http://x.cz/");
-        assert_eq!(p("kde je kůň"), "https://html.duckduckgo.com/html/?q=kde+je+k%C5%AF%C5%88");
+        assert_eq!(p("kde je kůň"), "https://html.duckduckgo.com/html/?q=kde%20je%20k%C5%AF%C5%88");
         assert_eq!(p("rust"), "https://html.duckduckgo.com/html/?q=rust");
+        #[cfg(unix)]
         assert_eq!(p("/tmp/a.html"), "file:///tmp/a.html");
-        assert!(parse_input("  ").is_none());
+        #[cfg(windows)]
+        {
+            for path in [r"C:\tmp\a.html", "C:/tmp/a.html", r"c:\tmp\x\..\a.html"] {
+                assert_eq!(p(path).to_lowercase(), "file:///c:/tmp/a.html");
+            }
+            assert_eq!(p(r"\\server\slozka\a.html"), "file://server/slozka/a.html");
+            for path in ["/tmp/a.html", r".\tmp\a.html", r"..\tmp\a.html", r"~\tmp\a.html"] {
+                assert!(p(path).starts_with("file:///") && p(path).ends_with("/tmp/a.html"), "{path}");
+            }
+        }
+        assert!(p("c: co to je").starts_with("https://html.duckduckgo.com/"));
+        assert_eq!(p("w a.cz/b"), "https://cs.wikipedia.org/w/index.php?search=a.cz%2Fb");
+        assert!(parse_input("  ", &Engines::default()).is_none());
         // Cesta se nesmí odeslat do vyhledávače.
         let parent = p("../a b.html");
         assert!(parent.starts_with("file:///") && parent.ends_with("/a%20b.html") && !parent.contains(".."), "{parent}");
@@ -446,14 +483,14 @@ mod tests {
     #[test]
     fn argument_prefers_existing_file() {
         // Testy běží ve složce projektu.
-        let p = |s| parse_argument(s).unwrap();
+        let p = |s| parse_argument(s, &Engines::default()).unwrap();
         for name in ["Cargo.toml", "src/main.rs"] {
             assert_eq!(p(name).to_file_path().unwrap(), std::path::absolute(name).unwrap());
         }
         assert_eq!(p("chybi.toml").as_str(), "https://chybi.toml/");
         // Složka není soubor.
         assert_eq!(p("src").as_str(), "https://html.duckduckgo.com/html/?q=src");
-        assert!(parse_argument("").is_none());
+        assert!(parse_argument("", &Engines::default()).is_none());
     }
 
     /// Server posílá data, dokud druhá strana nezavře spojení. Vrací, kolik jich odeslal.
@@ -496,6 +533,17 @@ mod tests {
         assert!(!check("application/octet-stream", "https://a.com/a.zip"));
         assert!(!check("text/html", "https://a.com/Soubor:a.pdf"));
         assert!(has_pdf_extension(&Url::parse("file:///tmp/A.PDF").unwrap()));
+    }
+
+    #[test]
+    fn recognizes_markdown() {
+        let check = |mime, url| is_markdown(mime, &Url::parse(url).unwrap());
+        assert!(check("text/markdown", "https://a.com/dokument"));
+        assert!(check("text/plain", "https://a.com/README.MD?x=1#y") && check("text/plain", "file:///tmp/a.markdown"));
+        assert!(!check("text/plain", "https://a.com/a.txt") && !check("text/plain", "https://a.com/?f=a.md"));
+        assert!(!check("text/html", "https://github.com/a/b/blob/main/README.md"));
+        let html = to_html(b"# A", "text/plain; charset=utf-8", &Url::parse("https://a.com/a.md").unwrap());
+        assert_eq!(html, "<title>A</title><h1 id=\"a\">A</h1>\n");
     }
 
     /// Na každé další spojení odpoví další z odpovědí. Vrací první řádek a tělo přijatých požadavků.
